@@ -125,174 +125,175 @@ def sanitize_name(name: str) -> str:
     return name
 
 
-delete_type_list = pd.read_csv(
-    "./Breast2/Breast2_delete_celltype_list.csv",
-    index_col=0
-).iloc[:, 0]
-newtype = delete_type_list
+if __name__ == "__main__":
+    delete_type_list = pd.read_csv(
+        "./Breast2/Breast2_delete_celltype_list.csv",
+        index_col=0
+    ).iloc[:, 0]
+    newtype = delete_type_list
 
 
-results = []
+    results = []
 
 
-for itype in newtype:
-    target_celltype_raw = str(itype)
-    target_celltype = sanitize_name(target_celltype_raw)
+    for itype in newtype:
+        target_celltype_raw = str(itype)
+        target_celltype = sanitize_name(target_celltype_raw)
 
     
-    delete_dir = f"./Breast2/Breast2_delete_{itype}"
+        delete_dir = f"./Breast2/Breast2_delete_{itype}"
 
-    if not os.path.isdir(delete_dir):
-        print(f"[Skip] delete dir not found: {delete_dir}")
-        continue
-
-
-    method_list = [
-        d for d in os.listdir(delete_dir)
-        if os.path.isdir(os.path.join(delete_dir, d))
-    ]
-
-    if len(method_list) == 0:
-        print(f"[Skip] No method folders in: {delete_dir}")
-        continue
-
-
-    for method in method_list:
-        method_dir = os.path.join(delete_dir, method)
-        adata_path = os.path.join(method_dir, "full_latent_adata.h5ad")
-
-        if not os.path.isfile(adata_path):
-            print(f"[Skip] h5ad not found: {adata_path}")
-            continue
-
-        print(f"\n=== Processing celltype: {target_celltype_raw} (sanitized: {target_celltype}) | method: {method} ===")
-
-        data = sc.read_h5ad(adata_path)
-
-        celltype_key = "cell_type"
-        if celltype_key not in data.obs.columns:
-            print(f"[Error] '{celltype_key}' not found in adata.obs for {target_celltype_raw} | {method}")
-            results.append({
-                "celltype": target_celltype_raw,
-                "method": method,
-                "da_auprc": np.nan,
-                "note": f"missing obs['{celltype_key}']"
-            })
-            continue
-
-        data.obs["cell_type_sanitized"] = data.obs[celltype_key].astype(str).map(sanitize_name)
-
-        matched_mask = (data.obs["cell_type_sanitized"] == target_celltype)
-        n_matched_cells = int(matched_mask.sum())
-
-        if n_matched_cells > 0:
-            print(f"[Match] target '{target_celltype_raw}' -> sanitized '{target_celltype}' "
-                  f"matched {n_matched_cells} cells in adata.obs['cell_type_sanitized'].")
-            matched_flag = True
-        else:
-            print(f"[No Match] target '{target_celltype_raw}' -> sanitized '{target_celltype}' "
-                  f"found 0 cells in adata.obs['cell_type_sanitized'].")
-            matched_flag = False
-
-
-        params = data.uns.get("neighbors", {}).get("params", {})
-        if "use_rep" not in params:
-            sc.pp.neighbors(data, use_rep="X")
-
-        try:
-            result = DALogFC(
-                data,
-                ref_query_key="id",
-                ref_key="ref",
-                query_key="query",
-                batch_key="sample_id",
-                celltype_key="cell_type",  
-                milo_design="~is_query",
-            )
-        except Exception as e:
-            print(f"[Error] DALogFC failed for {target_celltype_raw} | {method}: {e}")
-            results.append({
-                "celltype": target_celltype_raw,
-                "method": method,
-                "da_auprc": np.nan,
-                "note": f"DALogFC failed: {e}"
-            })
-            continue
-
-        adata = data
-
-        plot_DAlogFC(adata, output_dir="./Breast2/", min_logFC=3, alpha=0.001)
-        adata.obs["is_abnormal"] = (adata.obs["cell_type_sanitized"] == target_celltype).astype(int)
-
-
-        if "sample_adata" in adata.uns:
-            sample_adata = adata.uns["sample_adata"]
-        elif "sample_adata" in result.uns:
-            sample_adata = result.uns["sample_adata"]
-        else:
-            print(f"[Error] sample_adata not found for {target_celltype_raw} | {method}")
-            results.append({
-                "celltype": target_celltype_raw,
-                "method": method,
-                "da_auprc": np.nan,
-                "note": "sample_adata missing"
-            })
+        if not os.path.isdir(delete_dir):
+            print(f"[Skip] delete dir not found: {delete_dir}")
             continue
 
 
-        groups_mat = sample_adata.varm["groups"].copy()
+        method_list = [
+            d for d in os.listdir(delete_dir)
+            if os.path.isdir(os.path.join(delete_dir, d))
+        ]
 
-        n_OOR_cells = groups_mat[:, adata.obs["is_abnormal"] == 1].toarray().sum(1)
-
-        total_cells_per_nhood = np.array(groups_mat.sum(1)).ravel()
-
-        frac_OOR_cells = n_OOR_cells / (total_cells_per_nhood + 1e-10)
-        max_frac = frac_OOR_cells.max()
-        OOR_thresh = 0.2 * max_frac
-        y_true = (frac_OOR_cells > OOR_thresh).astype(int)
-
-        if "nhood_adata" in adata.uns:
-            nhood_adata = adata.uns["nhood_adata"]
-        elif "nhood_adata" in result.uns:
-            nhood_adata = result.uns["nhood_adata"]
-        else:
-            print(f"[Error] nhood_adata not found for {target_celltype_raw} | {method}")
-            results.append({
-                "celltype": target_celltype_raw,
-                "method": method,
-                "da_auprc": np.nan,
-                "note": "nhood_adata missing"
-            })
+        if len(method_list) == 0:
+            print(f"[Skip] No method folders in: {delete_dir}")
             continue
 
-        y_pred = nhood_adata.obs["logFC"].values
 
-        # da_auprc
-        if y_true.sum() == 0:
-            print(f"Warning: No positive nhoods found for target cell type '{target_celltype_raw}' in DAlogFC scores.")
-            da_auprc = 0.0
-            note = "no positive nhoods"
-        else:
+        for method in method_list:
+            method_dir = os.path.join(delete_dir, method)
+            adata_path = os.path.join(method_dir, "full_latent_adata.h5ad")
+
+            if not os.path.isfile(adata_path):
+                print(f"[Skip] h5ad not found: {adata_path}")
+                continue
+
+            print(f"\n=== Processing celltype: {target_celltype_raw} (sanitized: {target_celltype}) | method: {method} ===")
+
+            data = sc.read_h5ad(adata_path)
+
+            celltype_key = "cell_type"
+            if celltype_key not in data.obs.columns:
+                print(f"[Error] '{celltype_key}' not found in adata.obs for {target_celltype_raw} | {method}")
+                results.append({
+                    "celltype": target_celltype_raw,
+                    "method": method,
+                    "da_auprc": np.nan,
+                    "note": f"missing obs['{celltype_key}']"
+                })
+                continue
+
+            data.obs["cell_type_sanitized"] = data.obs[celltype_key].astype(str).map(sanitize_name)
+
+            matched_mask = (data.obs["cell_type_sanitized"] == target_celltype)
+            n_matched_cells = int(matched_mask.sum())
+
+            if n_matched_cells > 0:
+                print(f"[Match] target '{target_celltype_raw}' -> sanitized '{target_celltype}' "
+                      f"matched {n_matched_cells} cells in adata.obs['cell_type_sanitized'].")
+                matched_flag = True
+            else:
+                print(f"[No Match] target '{target_celltype_raw}' -> sanitized '{target_celltype}' "
+                      f"found 0 cells in adata.obs['cell_type_sanitized'].")
+                matched_flag = False
+
+
+            params = data.uns.get("neighbors", {}).get("params", {})
+            if "use_rep" not in params:
+                sc.pp.neighbors(data, use_rep="X")
+
             try:
-                da_auprc = compute_identification_metrics(y_true=y_true, y_score=y_pred)
-                note = ""
+                result = DALogFC(
+                    data,
+                    ref_query_key="id",
+                    ref_key="ref",
+                    query_key="query",
+                    batch_key="sample_id",
+                    celltype_key="cell_type",  
+                    milo_design="~is_query",
+                )
             except Exception as e:
-                print(f"[Error] AUPRC computation failed for {target_celltype_raw} | {method}: {e}")
-                da_auprc = np.nan
-                note = f"AUPRC failed: {e}"
+                print(f"[Error] DALogFC failed for {target_celltype_raw} | {method}: {e}")
+                results.append({
+                    "celltype": target_celltype_raw,
+                    "method": method,
+                    "da_auprc": np.nan,
+                    "note": f"DALogFC failed: {e}"
+                })
+                continue
 
-        print(f"Result -> celltype: {target_celltype_raw}, method: {method}, da_auprc: {da_auprc}")
+            adata = data
 
-        results.append({
-            "celltype": target_celltype_raw,
-            "method": method,
-            "da_auprc": da_auprc,
-            "note": note
-        })
+            plot_DAlogFC(adata, output_dir="./Breast2/", min_logFC=3, alpha=0.001)
+            adata.obs["is_abnormal"] = (adata.obs["cell_type_sanitized"] == target_celltype).astype(int)
 
-results_df = pd.DataFrame(results)
-save_path = "./Breast2/Breast2_DAlogFC_summary_new.csv"
-results_df.to_csv(save_path, index=False)
-print(f"\nAll done. Summary saved to: {save_path}")
-print(results_df.head())
+
+            if "sample_adata" in adata.uns:
+                sample_adata = adata.uns["sample_adata"]
+            elif "sample_adata" in result.uns:
+                sample_adata = result.uns["sample_adata"]
+            else:
+                print(f"[Error] sample_adata not found for {target_celltype_raw} | {method}")
+                results.append({
+                    "celltype": target_celltype_raw,
+                    "method": method,
+                    "da_auprc": np.nan,
+                    "note": "sample_adata missing"
+                })
+                continue
+
+
+            groups_mat = sample_adata.varm["groups"].copy()
+
+            n_OOR_cells = groups_mat[:, adata.obs["is_abnormal"] == 1].toarray().sum(1)
+
+            total_cells_per_nhood = np.array(groups_mat.sum(1)).ravel()
+
+            frac_OOR_cells = n_OOR_cells / (total_cells_per_nhood + 1e-10)
+            max_frac = frac_OOR_cells.max()
+            OOR_thresh = 0.2 * max_frac
+            y_true = (frac_OOR_cells > OOR_thresh).astype(int)
+
+            if "nhood_adata" in adata.uns:
+                nhood_adata = adata.uns["nhood_adata"]
+            elif "nhood_adata" in result.uns:
+                nhood_adata = result.uns["nhood_adata"]
+            else:
+                print(f"[Error] nhood_adata not found for {target_celltype_raw} | {method}")
+                results.append({
+                    "celltype": target_celltype_raw,
+                    "method": method,
+                    "da_auprc": np.nan,
+                    "note": "nhood_adata missing"
+                })
+                continue
+
+            y_pred = nhood_adata.obs["logFC"].values
+
+            # da_auprc
+            if y_true.sum() == 0:
+                print(f"Warning: No positive nhoods found for target cell type '{target_celltype_raw}' in DAlogFC scores.")
+                da_auprc = 0.0
+                note = "no positive nhoods"
+            else:
+                try:
+                    da_auprc = compute_identification_metrics(y_true=y_true, y_score=y_pred)
+                    note = ""
+                except Exception as e:
+                    print(f"[Error] AUPRC computation failed for {target_celltype_raw} | {method}: {e}")
+                    da_auprc = np.nan
+                    note = f"AUPRC failed: {e}"
+
+            print(f"Result -> celltype: {target_celltype_raw}, method: {method}, da_auprc: {da_auprc}")
+
+            results.append({
+                "celltype": target_celltype_raw,
+                "method": method,
+                "da_auprc": da_auprc,
+                "note": note
+            })
+
+    results_df = pd.DataFrame(results)
+    save_path = "./Breast2/Breast2_DAlogFC_summary_new.csv"
+    results_df.to_csv(save_path, index=False)
+    print(f"\nAll done. Summary saved to: {save_path}")
+    print(results_df.head())
 

@@ -1,17 +1,20 @@
-# train.py
+import json
+from pathlib import Path
 import torch
 import torch.nn as nn
 from torch import optim
-from torch.autograd import Function, Variable
+from torch.nn import functional as F
+from torch.autograd import Function
 from barbar import Bar
-from sklearn.cluster import KMeans
-from model import Generator, Encoder, Discriminatorxz, Discriminatorzz, Discriminatorxx, BatchClassifier, CellClassifier
+from model import (
+    BatchClassifier, CellClassifier, ConditionalBatchClassifier,
+    Discriminatorxx, Discriminatorxz, Discriminatorzz, Encoder, Generator,
+)
 from utils.utils import weights_init_normal
-import numpy as np
 import matplotlib.pyplot as plt
-import umap
 import os
 import pandas as pd
+import local_geometry
 
 
 
@@ -21,9 +24,7 @@ def set_requires_grad(net: nn.Module, mode=True):
 
 
 class GradientReversal(Function):
-    """
-    Gradient Reversal Layer (GRL) with a scaling factor.
-    """
+    """Keep the features in the forward pass and reverse their gradients."""
     @staticmethod
     def forward(ctx, x):
         return x
@@ -34,9 +35,7 @@ class GradientReversal(Function):
 
 
 class IdentityGRL(Function):
-    """
-    Gradient Reversal Layer (GRL) with a scaling factor.
-    """
+    """Pass cell-classification gradients back to the encoder unchanged."""
     @staticmethod
     def forward(ctx, x):
         return x
@@ -52,15 +51,58 @@ class ALADTrainer:
         self.train_loader = data
         self.device = device
 
-        # Warm-up / Loss 权重配置
-        self.base_lambda_adv = getattr(self.args, "lambda_adv", 1.0)
-        self.base_lambda_cycle = getattr(self.args, "lambda_cycle", 0.5)
-        self.base_lambda_batch = getattr(self.args, "lambda_batch", 0.4)
-        self.base_lambda_cell = getattr(self.args, "lambda_cell", 0.4)
-        self.warmup_epochs = getattr(self.args, "warmup_epochs", 10)
-        self.ramp_epochs = getattr(self.args, "ramp_epochs", 10)
-
         self.build_models()
+        self._configure_reference_losses()
+
+    def _configure_reference_losses(self):
+        args = self.args
+        if args.lambda_local < 0:
+            raise ValueError("lambda_local must be nonnegative")
+        dataset = self.train_loader.dataset
+        labels = dataset.labels.long().to(self.device)
+        batches = dataset.onehot.argmax(1).to(self.device)
+        counts = torch.bincount(
+            labels * args.num_batches + batches,
+            minlength=args.num_celltypes * args.num_batches,
+        ).reshape(args.num_celltypes, args.num_batches)
+        support = counts > 0
+        self.conditional_eligible = support.sum(1) >= 2
+
+        # Keep the conditional head's initialization independent of model initialization
+        # and restore the RNG stream before creating the reference topology.
+        devices = [torch.cuda.current_device()] if self.device.type == "cuda" else []
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(args.seed)
+            self.BatchClassifier = ConditionalBatchClassifier(self.BatchClassifier, support)
+        report = {
+            "counts": counts.cpu().tolist(),
+            "eligible_types": self.conditional_eligible.cpu().tolist(),
+            "eligible_ref_cells": int(self.conditional_eligible[labels].sum()),
+            "total_ref_cells": len(labels),
+            "loss_reduction": "mean over entire minibatch",
+            "query_labels_used_for_training": False,
+        }
+        output = Path(args.output_dir)
+        (output / "conditional_support.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+        self.local_topology = None
+        if args.lambda_local > 0:
+            self.local_topology = local_geometry.ReferenceTriplets(
+                dataset, seed=args.seed, k=args.local_k, pca_dim=args.local_pca_dim,
+                pca_fit_max=args.local_pca_fit_max, max_triplets=args.local_max_triplets,
+                negative_candidates=args.local_negative_candidates,
+            )
+            self.local_topology.save_report(output / 'local_topology.json')
+
+    def _conditional_batch_loss(self, z, labels, onehot):
+        eligible = self.conditional_eligible[labels]
+        if not eligible.any():
+            return z.sum() * 0
+        # Prevent singleton-batch types receiving gradients via BatchNorm statistics.
+        z = torch.where(eligible[:, None], z, z.detach())
+        logits = self.BatchClassifier(GradientReversal.apply(z), labels)
+        losses = F.cross_entropy(logits, onehot.argmax(1), reduction='none')
+        return (losses * eligible.to(losses.dtype)).mean()
 
     def _grad_norm(self, modules):
         total = 0.0
@@ -71,23 +113,9 @@ class ALADTrainer:
         return total ** 0.5
 
     def _lambda_schedule(self, epoch: int):
-
-        lambda_adv = self.base_lambda_adv
-        lambda_cycle = self.base_lambda_cycle
-
-        if epoch < self.warmup_epochs:
-            lambda_batch = 0.0
-            lambda_cell = 0.0
-        elif epoch < self.warmup_epochs + max(self.ramp_epochs, 1):
-            progress = (epoch - self.warmup_epochs + 1) / max(self.ramp_epochs, 1)
-            progress = min(max(progress, 0.0), 1.0)
-            lambda_batch = self.base_lambda_batch * progress
-            lambda_cell = self.base_lambda_cell * progress
-        else:
-            lambda_batch = self.base_lambda_batch
-            lambda_cell = self.base_lambda_cell
-
-        return lambda_adv, lambda_cycle, lambda_batch, lambda_cell
+        args = self.args
+        scale = local_geometry.ramp_weight(epoch, args.warmup_epochs, args.ramp_epochs)
+        return args.lambda_batch * scale, args.lambda_cell * scale
 
     def train(self):
         """Training the ALAD with batch effect removal."""
@@ -104,9 +132,8 @@ class ALADTrainer:
                 + list(self.Dzz.parameters()) \
                 + list(self.Dxx.parameters()) 
         optimizer_d = optim.Adam(params_, lr=self.args.lr, betas=(0.5, 0.999))
-        torch.manual_seed(42)
+        torch.manual_seed(self.args.seed)
         criterion = nn.BCEWithLogitsLoss()
-        batch_criterion = nn.CrossEntropyLoss()
         cell_criterion = nn.CrossEntropyLoss()
 
         epoch_losses = {
@@ -114,8 +141,13 @@ class ALADTrainer:
             "prob_dxz_real": [],"prob_dxz_fake": [],"prob_dzz_real": [],"prob_dzz_fake": [],"prob_dxx_real": [],"prob_dxx_fake": [],
             "grad_norm_G": [],"grad_norm_E": [],"grad_norm_Dxz": [],"grad_norm_Dzz": [],"grad_norm_Dxx": []
         }
-        for epoch in range(self.args.num_epochs+1):
-            lambda_adv, lambda_cycle, lambda_batch, lambda_cell = self._lambda_schedule(epoch)
+        epoch_losses.update(local_loss=[], lambda_local=[], local_triplet_count=[], local_active_hinge_fraction=[])
+        for epoch in range(self.args.num_epochs):
+            lambda_local = self.args.lambda_local * local_geometry.ramp_weight(
+                epoch, self.args.local_warmup, self.args.local_ramp
+            )
+            local_sum, local_count, local_active_sum = 0., 0, 0.
+            lambda_batch, lambda_cell = self._lambda_schedule(epoch)
             batch_active = lambda_batch > 0.0
             cell_active = lambda_cell > 0.0
 
@@ -124,12 +156,7 @@ class ALADTrainer:
 
             d_losses, ge_losses, batch_losses, cell_losses = 0, 0, 0, 0
             d_loss_dxz, d_loss_dzz, d_loss_dxx = 0, 0, 0
-            ge_loss_gexz, ge_loss_gezz, ge_loss_gexx , ge_loss_cycle = 0, 0, 0, 0
-
-            all_z_gen = []
-            all_onehot = []
-            all_barcodes = []
-            all_labels = []
+            ge_loss_gexz, ge_loss_gezz, ge_loss_gexx = 0, 0, 0
 
             prob_sums = {
                 "dxz_real": 0.0, "dxz_fake": 0.0,
@@ -141,24 +168,20 @@ class ALADTrainer:
                 "Dxz": 0.0, "Dzz": 0.0, "Dxx": 0.0
             }
 
-            for x, labels, onehot, barcodes in Bar(self.train_loader):
+            for x, labels, onehot, barcodes in (Bar(self.train_loader) if self.train_loader.batch_size is not None else self.train_loader):
                 x = x.to(self.device)
                 onehot = onehot.to(self.device)
-                all_labels.extend(labels.detach().numpy())
                 labels = labels.to(self.device)  
 
-                y_true = Variable(torch.ones((x.size(0), 1)).to(self.device))
-                y_fake = Variable(torch.zeros((x.size(0), 1)).to(self.device))
+                y_true = torch.ones((x.size(0), 1), device=self.device)
+                y_fake = torch.zeros((x.size(0), 1), device=self.device)
 
-                z_real = Variable(torch.randn((x.size(0), self.args.latent_dim)).to(self.device), requires_grad=False)
+                # Draw on the CPU before transfer so CPU/GPU runs use the historical prior RNG.
+                z_real = torch.randn((x.size(0), self.args.latent_dim)).to(self.device)
                 x_gen = self.G(z_real)
 
                 x_real = x.float().to(self.device)
                 z_gen = self.E(x_real)
-
-                all_z_gen.append(z_gen.detach())  
-                all_onehot.append(onehot.detach())
-                all_barcodes.extend(barcodes)
 
                 out_truexz, _ = self.Dxz(x_real, z_gen)
                 out_fakexz, _ = self.Dxz(x_gen, z_real)
@@ -184,9 +207,7 @@ class ALADTrainer:
                 prob_sums["dxx_fake"] += prob_dxx_fake
 
                 if batch_active:
-                    z_gen_reversed = GradientReversal.apply(z_gen)
-                    batch_preds = self.BatchClassifier(z_gen_reversed)
-                    batch_loss = batch_criterion(batch_preds, torch.argmax(onehot, dim=1))
+                    batch_loss = self._conditional_batch_loss(z_gen, labels, onehot)
                 else:
                     batch_loss = torch.zeros(1, device=self.device, dtype=torch.float32)
 
@@ -208,10 +229,23 @@ class ALADTrainer:
                 loss_gexx = criterion(out_fakexx, y_true) + criterion(out_truexx, y_fake)
                 cycle_consistency = loss_gezz + loss_gexx
 
-                loss_ge = lambda_adv * loss_gexz \
-                          + lambda_cycle * cycle_consistency \
-                          + lambda_batch * batch_loss \
-                          + lambda_cell * cell_loss
+                loss_ge = (
+                    self.args.lambda_adv * loss_gexz
+                    + self.args.lambda_cycle * cycle_consistency
+                    + lambda_batch * batch_loss
+                    + lambda_cell * cell_loss
+                )
+
+                if lambda_local > 0:
+                    triples = self.local_topology.sample(barcodes)
+                    local_value, active_fraction = local_geometry.encode_triplet_loss(
+                        self.E, self.train_loader.dataset, triples, self.device, self.args.local_margin
+                    )
+                    n_triplets = len(triples)
+                    loss_ge = loss_ge + lambda_local * local_value
+                    local_sum += local_value.item()
+                    local_count += n_triplets
+                    local_active_sum += active_fraction * n_triplets
 
                 optimizer_d.zero_grad()
                 optimizer_ge.zero_grad()
@@ -254,10 +288,13 @@ class ALADTrainer:
                 d_loss_dzz += loss_dzz.item()
                 d_loss_dxx += loss_dxx.item()
                 ge_loss_gexz += loss_gexz.item()
-                ge_loss_cycle += cycle_consistency.item()
                 ge_loss_gezz += loss_gezz.item()
                 ge_loss_gexx += loss_gexx.item()
 
+            epoch_losses["local_loss"].append(local_sum / len(self.train_loader))
+            epoch_losses["lambda_local"].append(lambda_local)
+            epoch_losses["local_triplet_count"].append(local_count)
+            epoch_losses["local_active_hinge_fraction"].append(local_active_sum / max(local_count, 1))
             num_batches = len(self.train_loader)
             prob_avg = {k: v / num_batches for k, v in prob_sums.items()}
             grad_avg = {k: v / num_batches for k, v in grad_sums.items()}
@@ -289,7 +326,7 @@ class ALADTrainer:
             )
             print(
                 "λ_adv: {:.2f}, λ_cycle: {:.2f}, λ_batch: {:.2f}, λ_cell: {:.2f}".format(
-                    lambda_adv, lambda_cycle, lambda_batch, lambda_cell
+                    self.args.lambda_adv, self.args.lambda_cycle, lambda_batch, lambda_cell
                 )
             )
 
@@ -316,7 +353,7 @@ class ALADTrainer:
             epoch_losses["grad_norm_Dxx"].append(grad_avg["Dxx"])
         self.save_weights()
 
-        results_dir = "loss"
+        results_dir = Path(self.args.output_dir) / 'loss'
         os.makedirs(results_dir, exist_ok=True)
 
         df_losses = pd.DataFrame(epoch_losses)
@@ -356,16 +393,19 @@ class ALADTrainer:
         state_dict_G = self.G.state_dict()
         state_dict_BatchClassifier = self.BatchClassifier.state_dict()
         state_dict_cellClassifier = self.cellClassifier.state_dict()
+        path = Path(self.args.output_dir) / 'weights/model_parameters.pth'
+        path.parent.mkdir(parents=True, exist_ok=True)
         torch.save({'Generator': state_dict_G,
                     'Encoder': state_dict_E,
                     'Discriminatorxz': state_dict_Dxz,
                     'Discriminatorxx': state_dict_Dxx,
                     'Discriminatorzz': state_dict_Dzz,
                     'BatchClassifier': state_dict_BatchClassifier,
-                    'cellClassifier': state_dict_cellClassifier}, 'weights/model_parameters.pth')
+                    'cellClassifier': state_dict_cellClassifier}, path)
 
     def load_weights(self):
-        state_dict = torch.load('weights/model_parameters.pth')
+        path = Path(self.args.output_dir) / 'weights/model_parameters.pth'
+        state_dict = torch.load(path, map_location=self.device)
 
         self.Dxz.load_state_dict(state_dict['Discriminatorxz'])
         self.Dxx.load_state_dict(state_dict['Discriminatorxx'])
@@ -377,7 +417,7 @@ class ALADTrainer:
 
 
     def lossPlot(self):
-        results_dir = "loss"
+        results_dir = Path(self.args.output_dir) / 'loss'
         csv_path = os.path.join(results_dir, "epoch_losses.csv")
         plots_dir = os.path.join(results_dir, "plots")
         os.makedirs(plots_dir, exist_ok=True)

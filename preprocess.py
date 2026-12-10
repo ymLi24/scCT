@@ -4,7 +4,6 @@ from torch.utils.data import Dataset, DataLoader
 from sklearn.preprocessing import LabelEncoder
 from sklearn.model_selection import train_test_split
 from sklearn.utils import resample
-import scanpy as sc
 
 from torch.utils.data import DataLoader
 import torch
@@ -133,6 +132,25 @@ def get_new_adata_dataloader(adata2, highly_variable_genes, label_mapping, args,
     return test_loader, new_label_mapping
 
 
+class KeepAllNonSingletonBatchSampler:
+    """Keep sampler order; split final (batch_size,1) into (batch_size-1,2)."""
+    def __init__(self, sampler, batch_size):
+        self.sampler=sampler; self.batch_size=batch_size
+        assert batch_size>=3 and len(sampler)>batch_size
+    def __len__(self):
+        return (len(self.sampler)+self.batch_size-1)//self.batch_size
+    def __iter__(self):
+        batch=[]; n=len(self.sampler); position=0
+        for idx in self.sampler:
+            batch.append(idx); position+=1
+            size=self.batch_size
+            if n%self.batch_size==1 and position-len(batch)==n-self.batch_size-1:
+                size=self.batch_size-1
+            if len(batch)==size:
+                yield batch;batch=[]
+        if batch:yield batch
+
+
 def get_resample_combined_single_cell_dataloader(
     data, args, label_column='level1', random_state=42, resampling_strategy='oversample'
 ):
@@ -202,8 +220,13 @@ def get_resample_combined_single_cell_dataloader(
     train_dataset = SingleCellDatasetWithOneHotAndBarcodes(combined_exp, combined_labels, dataset_onehot, combined_barcodes)
 
     # Step 5: Create DataLoader
-    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=0,
-    worker_init_fn=worker_init_fn)
+    if len(train_dataset)%args.batch_size==1:
+        from torch.utils.data import RandomSampler
+        sampler=KeepAllNonSingletonBatchSampler(RandomSampler(train_dataset), args.batch_size)
+        train_loader=DataLoader(train_dataset, batch_sampler=sampler, num_workers=0, worker_init_fn=worker_init_fn)
+    else:
+        train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=0,
+        worker_init_fn=worker_init_fn)
 
     return train_loader, label_mapping, final_genes
 

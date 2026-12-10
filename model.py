@@ -1,3 +1,5 @@
+import copy
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -239,6 +241,27 @@ class BatchClassifier(nn.Module):
 
         logits = self.fc_out(x)
         return logits
+
+
+class ConditionalBatchClassifier(BatchClassifier):
+    def __init__(self, original, support):
+        # Preserve every original head weight, including the latent-input block.
+        nn.Module.__init__(self)
+        for name, module in original.named_children():
+            self.add_module(name, copy.deepcopy(module))
+        c = support.shape[0]
+        old = self.fc1
+        self.fc1 = nn.Linear(old.in_features + c, old.out_features).to(old.weight.device)
+        with torch.no_grad():
+            self.fc1.weight[:, :old.in_features].copy_(old.weight)
+            nn.init.normal_(self.fc1.weight[:, old.in_features:], 0, .02)
+            self.fc1.bias.copy_(old.bias)
+        self.register_buffer('observed_support', support.bool())
+
+    def forward(self, z, labels):
+        condition = F.one_hot(labels.long(), self.observed_support.shape[0]).to(z.dtype)
+        logits = super().forward(torch.cat([z, condition], dim=1))
+        return logits.masked_fill(~self.observed_support[labels], torch.finfo(logits.dtype).min)
 
 
 class CellClassifier(nn.Module):
